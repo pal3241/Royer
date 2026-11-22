@@ -838,8 +838,8 @@ class RakNetTransport extends Transport {
 
   // ─── Internal: Socket & Receive Loop ────────────────────────────────
 
-  _createSocket() {
-    const dgram = require("node:dgram");
+  async _createSocket() {
+    const dgram = await import("node:dgram");
     const socket = dgram.createSocket("udp4");
 
     this._receiveHandler = (msg, rinfo) => this._handleMessage(msg, rinfo);
@@ -1263,7 +1263,7 @@ class RakNetTransport extends Transport {
   // ─── Internal: DNS Resolution ──────────────────────────────────────
 
   async _resolveHost(host) {
-    const dns = require("node:dns/promises");
+    const dns = await import("node:dns/promises");
     try {
       return await dns.resolve4(host);
     } catch {

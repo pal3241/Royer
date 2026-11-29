@@ -751,6 +751,34 @@ npm run format  # prettier
 
 ---
 
+## Known problems
+
+Honest status of what does **not** work yet:
+
+- **Walking / jumping / chatting in a real game does not work.** Movement and
+  chat send RakNet packets, but current Roblox game servers no longer answer
+  plain RakNet over UDP (verified live: a well-formed unconnected ping to the
+  server address from a fresh join script gets no reply). They front the game
+  with NetStack — RUPP-wrapped QUIC (ALPN `rbx-rtcio`) plus a session layer
+  and a `0x9B` anti-cheat challenge. A NetStack client is required for any
+  in-game action.
+- **`joinGame` / `joinServer` / `joinUser` only do the web join.** They return
+  a real server address, port, and `ClientTicket`, but do not spawn a
+  character. Note: `gamejoin.roblox.com` requires the header
+  `rbx-user-agent: Roblox/WinInet`, otherwise it answers
+  `status 12 "Unable to join Game"`.
+- **Even with a full NetStack client, the server may refuse to assign a
+  peer** (no character spawn) based on account/IP trust — e.g. unverified
+  accounts (age bracket 0) on mobile-carrier IPs get an immediate connection
+  drain even after answering the anti-cheat challenge correctly. This gate is
+  server-side and cannot be bypassed client-side.
+- **`whisper` needs a numeric target userId** — username resolution is not
+  implemented; it throws instead of sending to userId 0.
+- **Vision service** (`vision-service/`) needs Python + YOLO weights; not
+  bundled.
+
+---
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

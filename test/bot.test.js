@@ -137,7 +137,7 @@ describe("RobloxBot", () => {
   it("joinGame delegates to game.joinGame", async () => {
     const { bot } = makeBot();
     await bot.joinGame(12345);
-    expect(bot.game.joinGame).toHaveBeenCalledWith(12345);
+    expect(bot.game.joinGame).toHaveBeenCalledWith(12345, {});
   });
 
   it("joinUser delegates to game.joinUser", async () => {

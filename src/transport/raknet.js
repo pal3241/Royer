@@ -17,6 +17,7 @@
  * - RakNet source code (RakNet/RakPeer.cpp, RakNet/ReliabilityLayer.cpp)
  */
 
+import { randomBytes } from "node:crypto";
 import { Transport } from "./base.js";
 import { TransportError } from "../exceptions.js";
 import {
@@ -66,9 +67,29 @@ const RAKNET = {
   ID_NACK: 0xA0,
 };
 
+// Message id → frame name for every built-in RakNet message we act on.
+// connection_banned / invalid_password / incompatible_protocol were missing
+// here, so the matching cases in _handleBuiltinFrame could never fire and a
+// rejected connection looked like a hang.
+const BUILTIN_NAMES = {
+  [RAKNET.ID_UNCONNECTED_PONG]: "unconnected_pong",
+  [RAKNET.ID_CONNECTION_REQUEST_ACCEPTED]: "connection_accepted",
+  [RAKNET.ID_NEW_INCOMING_CONNECTION]: "new_connection",
+  [RAKNET.ID_DISCONNECTION_NOTIFICATION]: "disconnect",
+  [RAKNET.ID_CONNECTION_LOST]: "connection_lost",
+  [RAKNET.ID_CONNECTION_BANNED]: "connection_banned",
+  [RAKNET.ID_INVALID_PASSWORD]: "invalid_password",
+  [RAKNET.ID_INCOMPATIBLE_PROTOCOL]: "incompatible_protocol",
+  [RAKNET.ID_IP_RECENTLY_CONNECTED]: "ip_recently_connected",
+  [RAKNET.ID_CONNECTED_PONG]: "connected_pong",
+  [RAKNET.ID_ACKNOWLEDGE]: "acknowledge",
+  [RAKNET.ID_NACK]: "nack",
+  [RAKNET.ID_TIMESTAMP]: "timestamp",
+  [RAKNET.ID_PONG]: "pong",
+};
+
 // Reliability types (3 bits in frame flags)
-const RELIABILITY = {
-  UNRELIABLE: 0x0,
+const RELIABILITY = {  UNRELIABLE: 0x0,
   UNRELIABLE_SEQUENCED: 0x1,
   RELIABLE: 0x2,
   RELIABLE_ORDERED: 0x3,
@@ -89,6 +110,11 @@ const OFFLINE_MESSAGE_ID = new Uint8Array([
 
 // Protocol version
 const RAKNET_PROTOCOL_VERSION = 10;
+
+// Smallest MTU we will ever fragment against. Anything below this is a parse
+// error, not a real MTU: a negative chunk size makes _sendSplit loop forever.
+const MIN_MTU = 576;
+const DEFAULT_MTU = 1400;
 
 // ─── Type Encoders/Decoders ──────────────────────────────────────────
 
@@ -233,7 +259,7 @@ function encodePacket({ opcode, ...fields }) {
   }
 
   const buffer = new ArrayBuffer(byteLength);
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
   let offset = 0;
   view.setUint8(offset, opcode, true);
   offset += 1;
@@ -267,7 +293,7 @@ function encodePacket({ opcode, ...fields }) {
  * Returns { opcode, opcodeName, fields, _undefined? }.
  */
 function decodePacket(buffer) {
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
   let offset = 0;
 
   const opcode = view.getUint8(offset, true);
@@ -325,10 +351,55 @@ function writeU24(view, offset, value) {
 }
 
 /**
- * Read 24-bit unsigned integer (little-endian).
+ * dgram hands us a Buffer, not an ArrayBuffer. new DataView(buffer) throws on
+ * one, so normalize through this helper.
+ */
+function toDataView(buf) {
+  if (buf instanceof DataView) return buf;
+  if (ArrayBuffer.isView(buf)) {
+    return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new DataView(buf);
+}
+
+/**
+ * Read a 24-bit unsigned integer (little-endian).
  */
 function readU24(view, offset) {
   return view.getUint8(offset) | (view.getUint8(offset + 1) << 8) | (view.getUint8(offset + 2) << 16);
+}
+
+/** Split a u64 GUID into 8 little-endian bytes. */
+function guidBytes(guid) {
+  const out = new Uint8Array(8);
+  for (let i = 0; i < 8; i++) out[i] = Number((guid >> (8n * BigInt(i))) & 0xFFn);
+  return out;
+}
+
+/**
+ * Clamp an MTU to something a datagram can actually use.
+ *
+ * _sendSplit derives its chunk size from this. An MTU below 100 yields a
+ * negative chunk size and the fragment loop never terminates.
+ */
+function clampMtu(mtu) {
+  if (mtu === null || mtu === undefined) return DEFAULT_MTU;
+  const n = Number(mtu);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MTU;
+  return Math.max(MIN_MTU, Math.min(1492, Math.floor(n)));
+}
+
+/**
+ * Read the server name out of an unconnected pong payload.
+ * Payload after the 0x1C id: [pingTime:8][serverGuid:8][magic:16][len:u16 BE][name]
+ * so the length sits at payload offset 32 and the name at 34.
+ */
+function readPongName(payload) {
+  if (payload.byteLength < 34) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const len = view.getUint16(32, false);
+  if (payload.byteLength < 34 + len) return null;
+  return new TextDecoder().decode(payload.subarray(34, 34 + len));
 }
 
 /**
@@ -368,7 +439,7 @@ function buildRakNetFrame(payload, options = {}) {
   if (isSplit) headerSize += 12; // split info (4+4+4)
 
   const buffer = new ArrayBuffer(headerSize + payload.byteLength);
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
   let offset = 0;
 
   // Message ID
@@ -425,7 +496,7 @@ function buildRakNetFrame(payload, options = {}) {
 function parseRakNetFrame(buffer) {
   if (buffer.byteLength < 5) return null;
 
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
   let offset = 0;
 
   const messageId = view.getUint8(offset);
@@ -489,25 +560,11 @@ function parseRakNetFrame(buffer) {
     };
   }
 
-  // Built-in RakNet messages
-  const builtinNames = {
-    [RAKNET.ID_UNCONNECTED_PONG]: "unconnected_pong",
-    [RAKNET.ID_CONNECTION_REQUEST_ACCEPTED]: "connection_accepted",
-    [RAKNET.ID_NEW_INCOMING_CONNECTION]: "new_connection",
-    [RAKNET.ID_DISCONNECTION_NOTIFICATION]: "disconnect",
-    [RAKNET.ID_CONNECTION_LOST]: "connection_lost",
-    [RAKNET.ID_CONNECTED_PONG]: "connected_pong",
-    [RAKNET.ID_ACKNOWLEDGE]: "acknowledge",
-    [RAKNET.ID_NACK]: "nack",
-    [RAKNET.ID_TIMESTAMP]: "timestamp",
-    [RAKNET.ID_PONG]: "pong",
-  };
-
-  if (builtinNames[messageId]) {
+  if (BUILTIN_NAMES[messageId]) {
     return {
       frameType: "builtin",
       messageId,
-      name: builtinNames[messageId],
+      name: BUILTIN_NAMES[messageId],
       payload: buffer.slice(offset),
     };
   }
@@ -540,7 +597,7 @@ function buildAckFrame(ackRecords) {
   // Total size = 1 (msgId) + countWritten + totalRecordSize
   const size = 1 + countWritten + totalRecordSize;
   const buffer = new ArrayBuffer(size);
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
 
   view.setUint8(0, RAKNET.ID_ACKNOWLEDGE);
   writeVarU32(view, 1, records.length);
@@ -576,7 +633,7 @@ function buildNackFrame(seqs) {
 
   const size = 1 + countWritten + totalRecordSize;
   const buffer = new ArrayBuffer(size);
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
 
   view.setUint8(0, RAKNET.ID_NACK);
   writeVarU32(view, 1, records.length);
@@ -595,7 +652,7 @@ function buildNackFrame(seqs) {
  * Returns { type: "ack"|"nack", records: [{ seq, range? }] }.
  */
 function parseAckNackFrame(buffer) {
-  const view = new DataView(buffer);
+  const view = toDataView(buffer);
   let offset = 0;
 
   const messageId = view.getUint8(offset);
@@ -634,9 +691,10 @@ class SplitPacketReassembler {
     const { id, count, index } = splitInfo;
     let entry = this._buffers.get(id);
     if (!entry) {
-      entry = { count, chunks: new Map(), received: 0 };
+      entry = { count, chunks: new Map(), received: 0, createdAt: Date.now() };
       this._buffers.set(id, entry);
     }
+    entry.createdAt = entry.createdAt || Date.now();
     if (!entry.chunks.has(index)) {
       entry.chunks.set(index, chunk);
       entry.received++;
@@ -658,8 +716,17 @@ class SplitPacketReassembler {
     return null; // incomplete
   }
 
+  /**
+   * Drop incomplete splits that stopped arriving.
+   *
+   * A lost fragment leaves its entry in _buffers forever: nothing else removes
+   * it and the map has no size bound. Called from the retransmit loop.
+   */
   cleanup(maxAge = 30000) {
-    // Could add timestamp tracking for stale split packets
+    const cutoff = Date.now() - maxAge;
+    for (const [id, entry] of this._buffers) {
+      if ((entry.createdAt || 0) < cutoff) this._buffers.delete(id);
+    }
   }
 }
 
@@ -674,12 +741,15 @@ class RakNetTransport extends Transport {
     this._connected = false;
     this._socket = null;
     this._receiveHandler = null;
-    this._guid = BigInt("0x" + crypto.getRandomValues(new Uint8Array(8)).reduce((s, b) => s + b.toString(16).padStart(2, "0"), ""));
+    this._guid = randomBytes(8).readBigUInt64LE(0);
     this._remoteGuid = null;
-    this._mtu = 1400;
+    this._mtu = DEFAULT_MTU;
     this._sendSeq = 0;
     this._recvSeq = 0;
-    this._orderingIndices = new Array(256).fill(0);
+    // Outgoing and incoming ordering counters are separate sequence spaces.
+    // Sharing one array makes every received frame look like a duplicate.
+    this._sendOrdering = new Array(256).fill(0);
+    this._recvOrdering = new Array(256).fill(0);
     this._pendingAcks = new Map(); // seq -> { frame, options, retries, sentAt, acked }
     this._ackQueue = []; // outgoing ACK records
     this._ackInterval = null;
@@ -739,28 +809,24 @@ class RakNetTransport extends Transport {
     this._handshakeState = "resolved";
 
     // Create UDP socket
-    this._socket = this._createSocket();
+    this._socket = await this._createSocket();
     this._handshakeState = "socket_created";
 
-    // Step 1: Unconnected ping (get server GUID, MTU, timestamp)
+    // Step 1: Unconnected ping (get server GUID and timestamp)
     this._handshakeState = "pinging";
     const pong = await this._sendUnconnectedPing();
     this._remoteGuid = pong.serverGuid;
-    this._mtu = pong.mtu || 1400;
+    this._mtu = clampMtu(pong.mtu);
     this._serverTimestamp = pong.serverTimestamp || 0;
     this._timestampOffset = Date.now() - this._serverTimestamp;
 
-    // Step 2: Connection request
+    // Step 2: connection request, then wait for the accept that answers it.
+    // ID_CONNECTION_REQUEST_ACCEPTED is the only message a client ever gets
+    // for an established link. ID_NEW_INCOMING_CONNECTION (0x13) is delivered
+    // to the *server's* application layer, never to the client, so waiting for
+    // it here is an unconditional timeout.
     this._handshakeState = "requesting";
-    await this._sendConnectionRequest();
-
-    // Step 3: Wait for connection accepted
-    this._handshakeState = "accepting";
-    await this._waitForConnectionAccepted();
-
-    // Step 4: Wait for new incoming connection (fully established)
-    this._handshakeState = "establishing";
-    await this._waitForNewConnection();
+    await this._sendConnectionRequest(options.ticket || "");
 
     this._connected = true;
     this._handshakeState = "connected";
@@ -773,7 +839,7 @@ class RakNetTransport extends Transport {
       port,
       guid: this._remoteGuid,
       mtu: this._mtu,
-      handshakeSteps: ["unconnected_ping", "connection_request", "connection_accepted", "new_incoming_connection"],
+      handshakeSteps: ["unconnected_ping", "connection_request", "connection_accepted"],
     });
 
     return { host, port, guid: this._remoteGuid, mtu: this._mtu };
@@ -787,7 +853,7 @@ class RakNetTransport extends Transport {
       // Send disconnection notification
       const buf = new ArrayBuffer(1);
       new DataView(buf).setUint8(0, RAKNET.ID_DISCONNECTION_NOTIFICATION);
-      this._socket.send(buf, 0, buf.byteLength, this._remotePort, this._remoteAddr);
+      this._sendRaw(buf);
       // Wait a bit for send
       await new Promise(r => setTimeout(r, 50));
     }
@@ -831,16 +897,24 @@ class RakNetTransport extends Transport {
     return this._sendFrame(payload, {
       reliability: RELIABILITY.RELIABLE_ORDERED,
       orderingChannel: 0,
-      orderingIndex: this._orderingIndices[0]++,
+      orderingIndex: this._sendOrdering[0]++,
       sequenceNumber: ++this._sendSeq,
     });
   }
 
   // ─── Internal: Socket & Receive Loop ────────────────────────────────
 
+  /**
+   * Send raw bytes. Node's dgram rejects a bare ArrayBuffer, so wrap it.
+   */
+  _sendRaw(buffer) {
+    const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    this._socket.send(view, 0, view.byteLength, this._remotePort, this._remoteAddr);
+  }
+
   async _createSocket() {
     const dgram = await import("node:dgram");
-    const socket = dgram.createSocket("udp4");
+    const socket = dgram.default.createSocket("udp4");
 
     this._receiveHandler = (msg, rinfo) => this._handleMessage(msg, rinfo);
     socket.on("message", this._receiveHandler);
@@ -905,11 +979,6 @@ class RakNetTransport extends Transport {
       payload = reassembled;
     }
 
-    // Handle ACKs for reliable packets we sent
-    if (frame.reliability >= RELIABILITY.RELIABLE && frame.reliableSeq !== null) {
-      this._handleAck(frame.reliableSeq);
-    }
-
     // Queue ACK for reliable packets we received
     if (frame.reliability >= RELIABILITY.RELIABLE && frame.reliableSeq !== null) {
       this._ackQueue.push({ seq: frame.reliableSeq, range: 0 });
@@ -922,16 +991,12 @@ class RakNetTransport extends Transport {
       frame.reliability === RELIABILITY.RELIABLE_ORDERED_WITH_ACK_RECEIPT;
     if (frame.orderedSeq && hasOrdering_handler) {
       const { channel, index } = frame.orderedSeq;
-      const expected = this._orderingIndices[channel];
+      const expected = this._recvOrdering[channel];
       if (index < expected) {
         // Duplicate or out-of-order, suppress
         return;
       }
-      if (index > expected) {
-        // Gap - could queue for reordering, but for now just update
-        // In full implementation, would buffer and deliver in order
-      }
-      this._orderingIndices[channel] = index + 1;
+      this._recvOrdering[channel] = index + 1;
     }
 
     // Decode and emit Roblox packet
@@ -959,7 +1024,7 @@ class RakNetTransport extends Transport {
       case "connected_pong":
         // Update timestamp offset
         if (frame.payload.byteLength >= 8) {
-          const serverTime = Number(new DataView(frame.payload).getBigUint64(0, true));
+          const serverTime = Number(toDataView(frame.payload).getBigUint64(0, true));
           this._timestampOffset = Date.now() - serverTime;
         }
         break;
@@ -971,164 +1036,126 @@ class RakNetTransport extends Transport {
 
   // ─── Internal: Handshake Steps ──────────────────────────────────────
 
+  /**
+   * Step 1: unconnected ping.
+   *
+   * Request  [0x01][pingTime:i64 LE][magic:16][client GUID:8]
+   * Response [0x1C][pingTime:i64 LE][server GUID:i64 LE][magic:16][name:u16 BE + utf8]
+   *
+   * The pong has no MTU field. Reading one out of the GUID bytes produces a
+   * random number, which is how _sendSplit used to get a negative chunk size.
+   */
   _sendUnconnectedPing() {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this._socket.off("message", onMessage);
+        this._socket.removeListener("message", onMessage);
         reject(new TransportError("Unconnected ping timeout"));
       }, 5000);
 
-      const onPong = (frame) => {
-        if (frame.frameType === "builtin" && frame.name === "unconnected_pong") {
-          clearTimeout(timeout);
-          this._socket.off("message", onMessage);
-          resolve({
-            serverGuid: frame.payload.byteLength >= 8
-              ? BigInt("0x" + Array.from(new Uint8Array(frame.payload.slice(0, 8))).map(b => b.toString(16).padStart(2, "0")).join(""))
-              : this._guid,
-            mtu: frame.payload.byteLength >= 10
-              ? new DataView(frame.payload.slice(8, 10)).getUint16(0, true)
-              : 1400,
-            serverTimestamp: frame.payload.byteLength >= 18
-              ? Number(new DataView(frame.payload.slice(10, 18)).getBigUint64(0, true))
-              : 0,
-          });
-        }
-      };
-
-      const onMessage = (msg, rinfo) => {
+      const onMessage = (msg) => {
         const frame = parseRakNetFrame(msg);
-        if (frame) onPong(frame);
+        if (!frame || frame.frameType !== "builtin" || frame.name !== "unconnected_pong") return;
+        clearTimeout(timeout);
+        this._socket.removeListener("message", onMessage);
+        const p = frame.payload; // starts right after the 0x1C message id
+        const view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+        resolve({
+          serverGuid: p.byteLength >= 16 ? view.getBigUint64(8, true) : this._guid,
+          serverTimestamp: p.byteLength >= 8 ? Number(view.getBigUint64(0, true)) : 0,
+          mtu: null,
+          name: readPongName(p),
+        });
       };
 
       this._socket.on("message", onMessage);
 
-      // Build unconnected ping
-      // Format: [ID_UNCONNECTED_PING] [client GUID: 8] [timestamp: 8] [magic: 16]
-      const buf = new ArrayBuffer(1 + 8 + 8 + 16);
+      const buf = new ArrayBuffer(1 + 8 + 16 + 8);
       const view = new DataView(buf);
       view.setUint8(0, RAKNET.ID_UNCONNECTED_PING);
-      // Client GUID
-      const guidBytes = new Uint8Array(8);
-      for (let i = 0; i < 8; i++) guidBytes[i] = Number((this._guid >> (8n * BigInt(i))) & 0xFFn);
-      new Uint8Array(buf).set(guidBytes, 1);
-      // Timestamp
-      view.setBigUint64(9, BigInt(Date.now()), true);
-      // Magic
-      new Uint8Array(buf).set(OFFLINE_MESSAGE_ID, 17);
+      view.setBigUint64(1, BigInt(Date.now()), true);
+      new Uint8Array(buf).set(OFFLINE_MESSAGE_ID, 9);
+      new Uint8Array(buf).set(guidBytes(this._guid), 25);
 
-      this._socket.send(buf, 0, buf.byteLength, this._remotePort, this._remoteAddr);
+      this._sendRaw(buf);
     });
   }
 
-  _sendConnectionRequest() {
+  /**
+   * Step 2: connection request, and the single wait for the accept that
+   * answers it. Resolves only on ID_CONNECTION_REQUEST_ACCEPTED.
+   *
+   * Request [0x09][client GUID:8][time:i64][useSecurity:1][magic:16][password:u16 BE + utf8]
+   * Accept  [0x10][server GUID:8][client address:4][client port:u16 BE][mtu:u16 BE]...
+   *
+   * The password field is where the Roblox client ticket goes once a join
+   * script has been fetched. It stays empty for a bare RakNet connection.
+   */
+  _sendConnectionRequest(password = "") {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this._socket.off("message", onMessage);
+        this._socket.removeListener("message", onMessage);
         reject(new TransportError("Connection request timeout"));
-      }, 10000);
-
-      const onAccepted = (frame) => {
-        if (frame.frameType === "builtin" && frame.name === "connection_accepted") {
-          clearTimeout(timeout);
-          this._socket.off("message", onMessage);
-          resolve();
-        }
-      };
-
-      const onMessage = (msg, rinfo) => {
-        const frame = parseRakNetFrame(msg);
-        if (frame) onAccepted(frame);
-      };
-
-      this._socket.on("message", onMessage);
-
-      // Build connection request
-      // Format: [ID_CONNECTION_REQUEST] [client GUID: 8] [timestamp: 8] [useSecurity: 4] [mtu: 4] [magic: 16] [server address: 4/16] [requested port: 2]
-      const buf = new ArrayBuffer(1 + 8 + 8 + 4 + 4 + 16 + 4 + 2);
-      const view = new DataView(buf);
-      view.setUint8(0, RAKNET.ID_CONNECTION_REQUEST);
-      // Client GUID
-      const guidBytes = new Uint8Array(8);
-      for (let i = 0; i < 8; i++) guidBytes[i] = Number((this._guid >> (8n * BigInt(i))) & 0xFFn);
-      new Uint8Array(buf).set(guidBytes, 1);
-      // Timestamp
-      view.setBigUint64(9, BigInt(Date.now()), true);
-      // Use security (0 = none)
-      view.setUint32(17, 0, true);
-      // MTU
-      view.setUint32(21, this._mtu, true);
-      // Magic
-      new Uint8Array(buf).set(OFFLINE_MESSAGE_ID, 25);
-      // Server address (IPv4 = 4 bytes, we'll use 0.0.0.0 for now)
-      view.setUint32(41, 0, true);
-      // Requested port (0 = any)
-      view.setUint16(45, 0, true);
-
-      this._socket.send(buf, 0, buf.byteLength, this._remotePort, this._remoteAddr);
-    });
-  }
-
-  _waitForConnectionAccepted() {
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this._socket.off("message", onMessage);
-        reject(new TransportError("Connection accepted timeout"));
       }, 15000);
 
-      const onAccepted = (frame) => {
-        if (frame.frameType === "builtin" && frame.name === "connection_accepted") {
+      const onMessage = (msg) => {
+        const frame = parseRakNetFrame(msg);
+        if (!frame || frame.frameType !== "builtin") return;
+
+        if (frame.name === "connection_accepted") {
           clearTimeout(timeout);
-          this._socket.off("message", onMessage);
+          this._socket.removeListener("message", onMessage);
           this._handleConnectionAccepted(frame.payload);
           resolve();
+          return;
         }
-      };
 
-      const onMessage = (msg, rinfo) => {
-        const frame = parseRakNetFrame(msg);
-        if (frame) onAccepted(frame);
-      };
-
-      this._socket.on("message", onMessage);
-    });
-  }
-
-  _waitForNewConnection() {
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this._socket.off("message", onMessage);
-        reject(new TransportError("New incoming connection timeout"));
-      }, 10000);
-
-      const onNewConn = (frame) => {
-        if (frame.frameType === "builtin" && frame.name === "new_connection") {
+        // These three used to fall through as "unknown" frames and hang the
+        // caller until the timeout. Surface them instead.
+        if (
+          frame.name === "connection_banned" ||
+          frame.name === "invalid_password" ||
+          frame.name === "incompatible_protocol"
+        ) {
           clearTimeout(timeout);
-          this._socket.off("message", onMessage);
-          resolve();
+          this._socket.removeListener("message", onMessage);
+          reject(new TransportError(`Connection refused: ${frame.name}`));
         }
       };
 
-      const onMessage = (msg, rinfo) => {
-        const frame = parseRakNetFrame(msg);
-        if (frame) onNewConn(frame);
-      };
-
       this._socket.on("message", onMessage);
+
+      const pw = new TextEncoder().encode(password);
+      const buf = new ArrayBuffer(1 + 8 + 8 + 1 + 16 + 2 + pw.length);
+      const view = new DataView(buf);
+      let offset = 0;
+      view.setUint8(offset, RAKNET.ID_CONNECTION_REQUEST);
+      offset += 1;
+      new Uint8Array(buf).set(guidBytes(this._guid), offset);
+      offset += 8;
+      view.setBigUint64(offset, BigInt(Date.now()), true);
+      offset += 8;
+      view.setUint8(offset, 0); // useSecurity: no XTEA layer
+      offset += 1;
+      new Uint8Array(buf).set(OFFLINE_MESSAGE_ID, offset);
+      offset += 16;
+      view.setUint16(offset, pw.length, false);
+      offset += 2;
+      new Uint8Array(buf).set(pw, offset);
+
+      this._sendRaw(buf);
     });
   }
+
 
   _handleConnectionAccepted(payload) {
-    // Extract server GUID, MTU, timestamp
+    // [0x10][serverGuid:8][clientAddress:4][clientPort:u16 BE][mtu:u16 BE]
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     if (payload.byteLength >= 8) {
-      this._remoteGuid = BigInt("0x" + Array.from(new Uint8Array(payload.slice(0, 8))).map(b => b.toString(16).padStart(2, "0")).join(""));
+      this._remoteGuid = view.getBigUint64(0, true);
     }
-    if (payload.byteLength >= 10) {
-      this._mtu = new DataView(payload.slice(8, 10)).getUint16(0, true);
-    }
-    if (payload.byteLength >= 18) {
-      this._serverTimestamp = Number(new DataView(payload.slice(10, 18)).getBigUint64(0, true));
-      this._timestampOffset = Date.now() - this._serverTimestamp;
+    if (payload.byteLength >= 16) {
+      // Negotiated MTU, the only real MTU field we ever receive.
+      this._mtu = clampMtu(view.getUint16(14, false));
     }
   }
 
@@ -1141,7 +1168,7 @@ class RakNetTransport extends Transport {
 
   _sendFrame(payload, options) {
     const frame = buildRakNetFrame(payload, options);
-    this._socket.send(frame, 0, frame.byteLength, this._remotePort, this._remoteAddr);
+    this._sendRaw(frame);
 
     // Track for ACK if reliable
     if (options.reliability >= RELIABILITY.RELIABLE) {
@@ -1158,7 +1185,9 @@ class RakNetTransport extends Transport {
   }
 
   _sendSplit(payload) {
-    const maxChunk = this._mtu - 100;
+    // clampMtu already guarantees >= MIN_MTU, but a caller can set _mtu
+    // directly. Keep the chunk size positive or this loop runs backwards.
+    const maxChunk = Math.max(64, this._mtu - 100);
     const chunks = [];
     for (let i = 0; i < payload.byteLength; i += maxChunk) {
       chunks.push(payload.slice(i, i + maxChunk));
@@ -1171,7 +1200,7 @@ class RakNetTransport extends Transport {
       const result = this._sendFrame(chunks[i], {
         reliability: RELIABILITY.RELIABLE_ORDERED,
         orderingChannel: 0,
-        orderingIndex: this._orderingIndices[0]++,
+        orderingIndex: this._sendOrdering[0]++,
         sequenceNumber: ++this._sendSeq,
         isSplit: true,
         splitCount: chunks.length,
@@ -1192,7 +1221,7 @@ class RakNetTransport extends Transport {
         // Send batched ACKs
         const records = this._ackQueue.splice(0, 64); // max 64 per frame
         const ackFrame = buildAckFrame(records);
-        this._socket.send(ackFrame, 0, ackFrame.byteLength, this._remotePort, this._remoteAddr);
+        this._sendRaw(ackFrame);
       }
     }, 30); // ~33ms
   }
@@ -1211,7 +1240,7 @@ class RakNetTransport extends Transport {
 
         if (now - entry.sentAt > timeout && entry.retries < 10) {
           // Retransmit
-          this._socket.send(entry.frame, 0, entry.frame.byteLength, this._remotePort, this._remoteAddr);
+          this._sendRaw(entry.frame);
           entry.retries++;
           entry.sentAt = now;
         } else if (entry.retries >= 10) {
@@ -1235,7 +1264,7 @@ class RakNetTransport extends Transport {
     const entry = this._pendingAcks.get(seq);
     if (entry && !entry.acked) {
       // Immediate retransmit on NACK
-      this._socket.send(entry.frame, 0, entry.frame.byteLength, this._remotePort, this._remoteAddr);
+      this._sendRaw(entry.frame);
       entry.retries++;
       entry.sentAt = Date.now();
     }
@@ -1256,16 +1285,26 @@ class RakNetTransport extends Transport {
       const view = new DataView(buf);
       view.setUint8(0, RAKNET.ID_CONNECTED_PING);
       view.setBigUint64(1, BigInt(Date.now()), true);
-      this._socket.send(buf, 0, buf.byteLength, this._remotePort, this._remoteAddr);
+      this._sendRaw(buf);
     }, 10000);
   }
 
   // ─── Internal: DNS Resolution ──────────────────────────────────────
 
   async _resolveHost(host) {
+    // resolve4 does not handle IP literals, only DNS names.
+    const ipv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(host);
+    if (ipv4) return [host];
     const dns = await import("node:dns/promises");
     try {
-      return await dns.resolve4(host);
+      const addrs = await dns.resolve4(host);
+      if (addrs.length > 0) return addrs;
+    } catch {
+      // fall through to lookup
+    }
+    try {
+      const res = await dns.lookup(host, { family: 4 });
+      return [res.address];
     } catch {
       return [];
     }

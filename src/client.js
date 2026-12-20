@@ -39,7 +39,20 @@ export class RobloxClient {
       return this.transport;
     }
 
-    // Default: try RakNet, fall back to web
+    // A cookie is a web session; RakNet cannot use it, so go straight to web.
+    if (this.cookie) {
+      const web = new WebTransport({
+        cookie: this.cookie,
+        username: this.username,
+        password: this.password,
+      });
+      await web.connect({ cookie: this.cookie });
+      this.transport = web;
+      this._autoTransport = web;
+      return web;
+    }
+
+    // No cookie: try RakNet, fall back to web
     const raknet = new RakNetTransport({
       cookie: this.cookie,
       username: this.username,

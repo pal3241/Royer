@@ -9,7 +9,6 @@ export class Character {
     this.health = 100;
     this.maxHealth = 100;
     this.position = { x: 0, y: 0, z: 0 };
-    this.health = 100;
     this.alive = false;
     this.spawned = false;
   }

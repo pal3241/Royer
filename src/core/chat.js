@@ -56,13 +56,23 @@ export class Chat {
 
     this._requireTransport();
 
+    const targetUserId = this._resolveUserId(player);
+    if (!targetUserId) {
+      // Sending channel 2 with targetUserId 0 is a whisper to nobody, and the
+      // old code returned { sent: true } anyway. Refuse instead of lying.
+      throw new Error(
+        `Cannot whisper to "${player}": no userId known. Pass a numeric userId, ` +
+          "or load the entities plugin and wait for a playerJoin event."
+      );
+    }
+
     const packet = {
       opcode: 0x90,
       userId: this.bot?.character?.userId || 0,
       username: this.bot?.character?.username || "bot",
       message,
       channel: 2,
-      targetUserId: 0, // Would need to resolve player name to userId
+      targetUserId,
       timestamp: Date.now(),
     };
 
@@ -77,6 +87,27 @@ export class Chat {
     }
 
     return { message, to: player, sent: true, simulated: false };
+  }
+
+  /**
+   * Resolve a whisper target to a numeric userId.
+   * Accepts a userId directly, or looks the name up in bot.entities.
+   */
+  _resolveUserId(player) {
+    if (typeof player === "number" && Number.isFinite(player) && player > 0) {
+      return player;
+    }
+    const entities = this.bot?.entities;
+    if (!entities || typeof entities.get !== "function") return null;
+
+    const direct = entities.get(player);
+    if (direct?.userId) return Number(direct.userId);
+
+    const wanted = String(player).toLowerCase();
+    const match = entities
+      .getAll()
+      .find((e) => String(e.username ?? "").toLowerCase() === wanted);
+    return match?.userId ? Number(match.userId) : null;
   }
 
   get messageHistory() {

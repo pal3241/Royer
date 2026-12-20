@@ -58,7 +58,7 @@ export class PathfindingPlugin {
       for (const { dx, dz } of dirs) {
         const nx = x + dx;
         const nz = z + dz;
-        if (nx >= 0 && nx < width && nz >= 0 && nz < height && grid[nz][nx] === 0) {
+        if (nx >= 0 && nx < width && nz >= 0 && nz < height && grid[nz] && grid[nz][nx] === 0) {
           result.push({ x: nx, z: nz });
         }
       }
@@ -121,11 +121,13 @@ export class PathfindingPlugin {
     const pathfinder = {
       name: "pathfinding",
       gridSize,
-      width,
-      height,
-      grid,
-      start: { ...start },
-      goal: { ...goal },
+      // These were plain copies of the closure values, so setGrid/setStart/
+      // setGoal updated the closure and left the public object stale.
+      get width() { return width; },
+      get height() { return height; },
+      get grid() { return grid; },
+      get start() { return { ...start }; },
+      get goal() { return { ...goal }; },
 
       setGrid(newGrid, w, h) {
         width = w || newGrid[0].length;

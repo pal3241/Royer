@@ -26,6 +26,7 @@ export class RobloxBot extends RobloxEventEmitter {
     this.game = null;
     this.plugins = new PluginManager(this);
     this._started = false;
+    this._boundTransport = null;
   }
 
   async start() {
@@ -64,6 +65,11 @@ export class RobloxBot extends RobloxEventEmitter {
   _bindTransportEvents() {
     const t = this.client.transport;
     if (!t || typeof t.on !== "function") return;
+
+    // start() runs again after every auto-reconnect. Binding twice means the
+    // same packet is handled twice, so a !buy command buys twice.
+    if (this._boundTransport === t) return;
+    this._boundTransport = t;
 
     t.on("error", (err) => this.emit("error", err));
     t.on("disconnect", () => {
@@ -152,6 +158,20 @@ export class RobloxBot extends RobloxEventEmitter {
     }
   }
 
+  /**
+   * Log in with a Quick Login code instead of a password.
+   * Call before start(); onCode({ code, enterUrl }) fires as soon as the code exists.
+   */
+  async loginWithCode(options = {}) {
+    if (this._started) {
+      throw new Error("loginWithCode() must be called before start().");
+    }
+    const { QuickLogin } = await import("./core/quick_login.js");
+    const result = await new QuickLogin(options).login(options);
+    this.options.cookie = result.cookie;
+    return result;
+  }
+
   async stop() {
     if (this.client) {
       await this.client.disconnect();
@@ -196,9 +216,64 @@ export class RobloxBot extends RobloxEventEmitter {
     return this.movement.jump(count, interval);
   }
 
-  async joinGame(gameId) {
+  async joinGame(placeId, options = {}) {
     if (!this.game) throw new Error("Bot not started. Call start() first.");
-    return this.game.joinGame(gameId);
+    return this.game.joinGame(placeId, options);
+  }
+
+  async getJoinScript(placeId, options = {}) {
+    if (!this.game) throw new Error("Bot not started. Call start() first.");
+    return this.game.getJoinScript(placeId, options);
+  }
+
+  /**
+   * Join a place on the web side, then open the UDP game transport.
+   * Throws if the server refuses or never answers.
+   */
+  async enterGame(placeId, options = {}) {
+    if (!this.game) throw new Error("Bot not started. Call start() first.");
+
+    const join = await this.joinGame(placeId, options);
+    const connection = await this.game.connectGame(join, options);
+
+    // Swap the game transport in; keep this.game on the web transport so
+    // join/leave calls keep working.
+    this.client.transport = connection.transport;
+    this.movement = new Movement(this.client.transport, this.character);
+    this.chat = new Chat(this.client.transport, this);
+    this._bindTransportEvents();
+
+    this.emit("gameConnected", join);
+    return { join, connection };
+  }
+
+  async connectGame(endpoint, options = {}) {
+    if (!this.game) throw new Error("Bot not started. Call start() first.");
+    return this.game.connectGame(endpoint, options);
+  }
+
+  /**
+   * Real in-game connection: web join + RUPP/QUIC game transport + 0x9B
+   * challenge solve, driven through the NetStack bridge (custom-client-1's
+   * rbxplay binary). Resolves with { challenge, answered, peerAssigned, ... }.
+   * peerAssigned=true means the server accepted us and started replication
+   * (i.e. we spawned).
+   */
+  async spawnInGame(placeId, options = {}) {
+    const { NetstackBridge } = await import("./core/netstack_bridge.js");
+    const cookie = this.options.cookie || this.client?.cookie;
+    const bridge = new NetstackBridge({ ...options, cookie });
+
+    // The bundled binary parses --place as int32. Larger place ids (some
+    // experiences now use them) must go through a raw gamejoin reply.
+    const opts = { ...options };
+    if (!opts.joinReply && Number(placeId) > 2147483647) {
+      opts.joinReply = await this.client.transport.getJoinReply(placeId, options);
+    }
+
+    const result = await bridge.spawnInGame(placeId, opts);
+    if (result.peerAssigned) this.emit("spawn", this.character);
+    return result;
   }
 
   async joinUser(userId) {

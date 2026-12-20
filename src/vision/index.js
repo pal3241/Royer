@@ -6,10 +6,20 @@
  * Set VISION_SERVICE_URL in .env to use them.
  */
 
+// global fetch has existed since Node 18; "node:fetch" does not exist and
+// every call used to die on ERR_UNKNOWN_BUILTIN_MODULE before sending anything.
+function getFetch() {
+  if (typeof globalThis.fetch !== "function") {
+    throw new Error("This Node build has no global fetch. Node 18+ is required.");
+  }
+  return globalThis.fetch;
+}
+
 export class VisionDetector {
   constructor(options = {}) {
     this.serviceUrl = options.serviceUrl || process.env.VISION_SERVICE_URL || null;
-    this.defaultLabel = options.defaultLabel || "player";
+    // yolov8n is trained on COCO, whose class is "person", not "player".
+    this.defaultLabel = options.defaultLabel || "person";
   }
 
   async detect(imageBuffer, options = {}) {
@@ -19,11 +29,12 @@ export class VisionDetector {
       );
     }
 
-    const { fetch } = await import("node:fetch");
+    const fetch = getFetch();
     const label = options.label || this.defaultLabel;
 
     const form = new FormData();
-    form.append("image", new Blob([imageBuffer]), "frame.jpg");
+    // The service declares `file: UploadFile = File(...)`.
+    form.append("file", new Blob([imageBuffer]), "frame.jpg");
     form.append("label", label);
 
     const res = await fetch(`${this.serviceUrl}/detect`, {
@@ -50,9 +61,9 @@ export class VLM {
         "VISION_SERVICE_URL not set for VLM.describe."
       );
     }
-    const { fetch } = await import("node:fetch");
+    const fetch = getFetch();
     const form = new FormData();
-    form.append("image", new Blob([imageBuffer]), "frame.jpg");
+    form.append("file", new Blob([imageBuffer]), "frame.jpg");
     const res = await fetch(`${this.serviceUrl}/describe`, {
       method: "POST",
       body: form,
@@ -66,7 +77,7 @@ export class VLM {
     if (!this.serviceUrl) {
       throw new Error("VISION_SERVICE_URL not set for VLM.ask.");
     }
-    const { fetch } = await import("node:fetch");
+    const fetch = getFetch();
     const res = await fetch(`${this.serviceUrl}/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

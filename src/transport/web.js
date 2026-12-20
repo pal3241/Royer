@@ -6,13 +6,23 @@
  */
 
 import axios from "axios";
+import { randomUUID } from "node:crypto";
 import { Transport } from "./base.js";
 import { AuthError, TransportError, NotImplementedError } from "../exceptions.js";
-import { buildRobloxUri } from "../utils.js";
 
 const BASE_URL = "https://www.roblox.com";
+const AUTH_API = "https://auth.roblox.com/v1";
+const GAMEJOIN_API = "https://gamejoin.roblox.com/v1";
 const GAMES_API = "https://games.roblox.com/v1";
 const FRIENDS_API = "https://friends.roblox.com/v1";
+const USERS_API = "https://users.roblox.com/v1";
+const PRESENCE_API = "https://presence.roblox.com/v1";
+const UNIVERSES_API = "https://apis.roblox.com/universes/v1";
+
+// gamejoin only issues a join script when the request claims to come from a
+// real client. Without this header every join answers status 12, "Unable to
+// join Game 311", even with a valid auth ticket.
+const RBX_USER_AGENT = "Roblox/WinInet";
 
 export class WebTransport extends Transport {
   constructor(options = {}) {
@@ -20,6 +30,7 @@ export class WebTransport extends Transport {
     this.cookie = options.cookie || null;
     this.username = options.username || null;
     this.password = options.password || null;
+    this._csrf = new Map(); // origin -> token
     this._client = axios.create({
       baseURL: BASE_URL,
       headers: {
@@ -56,34 +67,44 @@ export class WebTransport extends Transport {
   }
 
   async _login(username, password) {
+    // /api/login was retired. v2/login is the live endpoint, still behind
+    // XSRF and usually behind a captcha challenge for new sessions.
     try {
-      const res = await this._client.post("/api/login", {
-        username,
-        password,
+      const res = await this._request({
+        method: "post",
+        url: "https://auth.roblox.com/v2/login",
+        headers: { "Content-Type": "application/json" },
+        data: { ctype: "Username", cvalue: username, password },
       });
 
-      const setCookie = res.headers["set-cookie"];
-      if (setCookie) {
-        const match = setCookie.find((c) => c.startsWith(".ROBLOSECURITY="));
-        if (match) {
-          this.cookie = match.split(";")[0].split("=")[1];
-          this._client.defaults.headers.common[
-            "Cookie"
-          ] = `.ROBLOSECURITY=${this.cookie}`;
-          this._connected = true;
-          return { authenticated: true, method: "login" };
+      if (res.status === 200) {
+        const setCookie = res.headers["set-cookie"];
+        const match = Array.isArray(setCookie)
+          ? setCookie.find((c) => c.startsWith(".ROBLOSECURITY="))
+          : null;
+        if (!match) {
+          throw new AuthError("Login succeeded but no .ROBLOSECURITY cookie was set.");
         }
+        this.cookie = match.split(";")[0].split("=")[1];
+        this._client.defaults.headers.common[
+          "Cookie"
+        ] = `.ROBLOSECURITY=${this.cookie}`;
+        this._connected = true;
+        return { authenticated: true, method: "login" };
       }
 
-      throw new AuthError("Login succeeded but no .ROBLOSECURITY cookie was set.");
-    } catch (err) {
-      if (err instanceof AuthError) throw err;
-      if (err.response && err.response.status === 403) {
+      const challenges = res.data?.errors?.[0]?.fieldData || {};
+      if (challenges.captchaId || res.status === 403) {
         throw new AuthError(
-          "Login failed — CAPTCHA, email verification, or 2FA required. " +
-            "Supply ROBLOSECURITY directly in .env as a workaround."
+          "Login needs a captcha or 2FA challenge, which this client cannot solve. " +
+            "Use Quick Login (bot.loginWithCode) or paste a .ROBLOSECURITY cookie."
         );
       }
+      throw new AuthError(
+        `Login failed (HTTP ${res.status}): ${res.data?.errors?.[0]?.message || "unknown error"}`
+      );
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
       throw new TransportError(`Login request failed: ${err.message}`);
     }
   }
@@ -120,21 +141,15 @@ export class WebTransport extends Transport {
     }
     const method = (init.method || "GET").toUpperCase();
     try {
-      let res;
-      if (method === "GET") {
-        res = await this._client.get(url, {
-          params: init.params || undefined,
-          headers: init.headers || undefined,
-        });
-      } else if (method === "POST") {
-        res = await this._client.post(url, init.body, {
-          headers: init.headers || undefined,
-        });
-      } else {
-        res = await this._client.request({ method, url, ...init });
-      }
+      const res = await this._request({
+        method,
+        url,
+        params: init.params || undefined,
+        headers: init.headers || undefined,
+        data: init.body,
+      });
       return {
-        ok: true,
+        ok: res.status >= 200 && res.status < 300,
         status: res.status,
         statusText: res.statusText,
         json: async () => res.data,
@@ -153,84 +168,279 @@ export class WebTransport extends Transport {
     }
   }
 
-  async joinGame(gameId) {
+  /**
+   * Authenticated request with XSRF handling.
+   *
+   * Roblox answers the first POST of a session with 403 plus an
+   * x-csrf-token header. Cache it per origin and retry once.
+   */
+  async _request(config) {
     if (!this._connected) {
       throw new TransportError("Not connected. Call connect() first.");
     }
-    const uri = buildRobloxUri({ placeId: gameId, type: "InGame" });
-    await this._client.get(uri, { responseType: "text" });
-    return { gameId, method: "uri" };
+
+    const origin = config.origin || BASE_URL;
+    const send = () =>
+      this._client.request({
+        validateStatus: () => true,
+        ...config,
+        headers: {
+          Origin: origin,
+          Referer: `${origin}/`,
+          ...config.headers,
+          ...(this._csrf.has(origin)
+            ? { "x-csrf-token": this._csrf.get(origin) }
+            : {}),
+        },
+      });
+
+    let res = await send();
+    if (res.status === 403 && res.headers["x-csrf-token"]) {
+      this._csrf.set(origin, res.headers["x-csrf-token"]);
+      res = await send();
+    }
+    return res;
+  }
+
+  /**
+   * Get a short-lived authentication ticket. This is the credential the game
+   * server accepts, and it is not the same thing as the .ROBLOSECURITY cookie.
+   */
+  async getAuthenticationTicket() {
+    const res = await this._request({
+      method: "post",
+      url: `${AUTH_API}/authentication-ticket`,
+      headers: { "Content-Type": "application/json" },
+      data: {},
+    });
+
+    const ticket = res.headers["rbx-authentication-ticket"];
+    if (!ticket) {
+      throw new AuthError(
+        `Could not obtain an authentication ticket (HTTP ${res.status}). ` +
+          "The cookie is probably expired, or the account needs a challenge."
+      );
+    }
+    return ticket;
+  }
+
+  async getUniverseId(placeId) {
+    const res = await this._request({
+      method: "get",
+      url: `${UNIVERSES_API}/places/${Number(placeId)}/universe`,
+    });
+    const universeId = res.data?.universeId;
+    if (!universeId) {
+      throw new TransportError(
+        `Could not resolve place ${placeId} to a universe (HTTP ${res.status}).`
+      );
+    }
+    return universeId;
+  }
+
+  /**
+   * Ask Roblox for a join script.
+   *
+   * The join script is what a real client receives when it joins: the server
+   * address, the port, the ClientTicket the game server validates, and the
+   * NetStack parameters. It does not spawn a character by itself.
+   */
+  async getJoinScript(placeId, options = {}) {
+    const data = await this.getJoinReply(placeId, options);
+    return data.joinScript;
+  }
+
+  /**
+   * Raw gamejoin reply: joinScript plus joinTicket (SerializedClientFields /
+   * EncryptedServerFields), which the native game transport needs to build its
+   * join packet.
+   */
+  async getJoinReply(placeId, options = {}) {
+    const place = Number(placeId);
+    if (!Number.isInteger(place) || place <= 0) {
+      throw new TransportError(`placeId must be a positive integer, got ${placeId}`);
+    }
+
+    const jobId = options.jobId || options.gameId || null;
+    const ticket = await this.getAuthenticationTicket();
+
+    const body = {
+      placeId: place,
+      isTeleport: !!options.isTeleport,
+      gameJoinAttemptId: randomUUID(),
+    };
+    if (jobId) body.gameId = String(jobId);
+
+    const res = await this._request({
+      method: "post",
+      url: jobId ? `${GAMEJOIN_API}/join-game-instance` : `${GAMEJOIN_API}/join-game`,
+      headers: {
+        "Content-Type": "application/json",
+        "RBX-Authentication-Ticket": ticket,
+        "rbx-user-agent": RBX_USER_AGENT,
+        Referer: `${BASE_URL}/games/${place}/`,
+      },
+      data: body,
+    });
+
+    const data = res.data || {};
+    if (!data.joinScript) {
+      throw new TransportError(
+        `Roblox refused the join (status ${data.status}: ${data.message || "no message"}). ` +
+          "Status 12 usually means the place is private, age-gated, or full."
+      );
+    }
+    return data;
+  }
+
+  /**
+   * Turn a raw join script into the handful of fields a client needs.
+   *
+   * MachineAddress is often a private 10.x address. The reachable endpoint is
+   * UdmuxEndpoints[0] (or ServerConnections[0] when that is missing).
+   */
+  _describeJoin(script) {
+    const endpoint =
+      script.UdmuxEndpoints?.[0] ||
+      script.ServerConnections?.[0] ||
+      (script.MachineAddress
+        ? { Address: script.MachineAddress, Port: script.ServerPort }
+        : null);
+
+    let netStack = null;
+    if (script.NetStackConfig) {
+      try {
+        netStack = JSON.parse(decodeURIComponent(script.NetStackConfig));
+      } catch {
+        netStack = null;
+      }
+    }
+
+    return {
+      placeId: script.PlaceId,
+      universeId: script.UniverseId,
+      jobId: script.GameId,
+      userId: script.UserId,
+      username: script.UserName,
+      serverAddress: endpoint?.Address ?? null,
+      serverPort: endpoint?.Port ?? null,
+      machineAddress: script.MachineAddress ?? null,
+      clientTicket: script.ClientTicket ?? null,
+      netStackPort: script.NetStackPort ?? null,
+      netStack,
+      joinScript: script,
+    };
+  }
+
+  async joinGame(placeId, options = {}) {
+    const script = await this.getJoinScript(placeId, options);
+    return this._describeJoin(script);
   }
 
   async joinUser(userId) {
-    if (!this._connected) {
-      throw new TransportError("Not connected. Call connect() first.");
+    const presence = await this.getPresence([Number(userId)]);
+    const entry = presence.find((p) => Number(p.userId) === Number(userId));
+    if (!entry || entry.userPresenceType !== 2 || !entry.placeId) {
+      throw new TransportError(
+        `User ${userId} is not in a joinable game right now ` +
+          `(presence type ${entry?.userPresenceType ?? "unknown"}).`
+      );
     }
-    const uri = buildRobloxUri({ userId, type: "FollowUser" });
-    await this._client.get(uri, { responseType: "text" });
-    return { userId, method: "uri" };
+    const result = await this.joinGame(entry.placeId, { jobId: entry.gameId });
+    return { ...result, userId: Number(userId) };
   }
 
-  async joinServer(gameId, jobId) {
-    if (!this._connected) {
-      throw new TransportError("Not connected. Call connect() first.");
+  async joinServer(placeId, jobId) {
+    if (!jobId) {
+      throw new TransportError("joinServer needs a jobId (server instance id).");
     }
-    const uri = buildRobloxUri({ placeId: gameId, gameInstanceId: jobId, type: "InGame" });
-    await this._client.get(uri, { responseType: "text" });
-    return { gameId, jobId, method: "uri" };
+    const result = await this.joinGame(placeId, { jobId });
+    return { ...result, jobId };
   }
 
   async leaveGame() {
     if (!this._connected) {
       throw new TransportError("Not connected. Call connect() first.");
     }
-    await this._client.post("/game/end");
+    // Best-effort. Roblox has no documented leave endpoint; the client just
+    // drops its UDP session. Kept so callers do not have to branch.
     return { left: true };
   }
 
   async findServers(gameId, options = {}) {
-    if (!this._connected) {
-      throw new TransportError("Not connected. Call connect() first.");
-    }
     const {
       limit = 10,
       descending = true,
       ignoreFullServers = true,
     } = options;
-    const url = `${GAMES_API}/games/${gameId}/servers/Public`;
-    const res = await this._client.get(url, {
+    const res = await this._request({
+      method: "get",
+      url: `${GAMES_API}/games/${Number(gameId)}/servers/Public`,
       params: {
         sortOrder: descending ? "Desc" : "Asc",
         excludeFullGames: ignoreFullServers ? "true" : "false",
         limit,
       },
     });
-    const data = res.data.data || [];
+    const data = res.data?.data || [];
     return data.map((s) => s.id);
   }
 
   async getPresence(userIds) {
-    if (!this._connected) {
-      throw new TransportError("Not connected. Call connect() first.");
-    }
-    const res = await this._client.post(`${GAMES_API}/users/presence`, {
-      userIds,
+    // presence lives on its own host; games.roblox.com/v1/users/presence is 404.
+    const res = await this._request({
+      method: "post",
+      url: `${PRESENCE_API}/presence/users`,
+      headers: { "Content-Type": "application/json" },
+      data: { userIds: userIds.map(Number) },
     });
-    return res.data || [];
+    return res.data?.userPresences || [];
   }
 
-  async getFriends() {
-    if (!this._connected) {
-      throw new TransportError("Not connected. Call connect() first.");
+  async getAuthenticatedUser() {
+    const res = await this._request({ method: "get", url: `${USERS_API}/users/authenticated` });
+    if (res.status !== 200 || !res.data?.id) {
+      throw new AuthError(
+        `Cookie is not valid (HTTP ${res.status}). Log in again.`
+      );
     }
-    const res = await this._client.get(`${FRIENDS_API}/user/friends`);
-    return res.data.data || [];
+    return res.data;
+  }
+
+  async getFriends(userId) {
+    const id = userId ?? (await this.getAuthenticatedUser()).id;
+    const res = await this._request({
+      method: "get",
+      url: `${FRIENDS_API}/users/${id}/friends`,
+    });
+    const friends = res.data?.data || [];
+    // The friends list endpoint returns empty name/displayName fields, so
+    // resolve real names in batches through the users endpoint.
+    const names = await this.getUsersByIds(friends.map((f) => f.id));
+    const byId = new Map(names.map((u) => [u.id, u]));
+    return friends.map((f) => ({ ...f, ...(byId.get(f.id) || {}) }));
+  }
+
+  async getUsersByIds(userIds) {
+    const out = [];
+    for (let i = 0; i < userIds.length; i += 100) {
+      const res = await this._request({
+        method: "post",
+        url: `${USERS_API}/users`,
+        headers: { "Content-Type": "application/json" },
+        data: { userIds: userIds.slice(i, i + 100).map(Number) },
+      });
+      out.push(...(res.data?.data || []));
+    }
+    return out;
   }
 
   async getFriendByUsername(username) {
     const friends = await this.getFriends();
     return friends.find(
-      (f) => f.username?.toLowerCase() === String(username).toLowerCase()
+      (f) =>
+        String(f.name ?? f.username ?? "").toLowerCase() ===
+        String(username).toLowerCase()
     );
   }
 }

@@ -21,9 +21,11 @@ Env vars:
 
 import io
 import os
+import json
+import asyncio
 import logging
 from typing import List, Optional
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, Form, Request
 from fastapi.responses import JSONResponse
 from PIL import Image
 from openai import OpenAI
@@ -39,7 +41,14 @@ VLM_BASE_URL = os.getenv("VLM_BASE_URL")
 VLM_API_KEY = os.getenv("VLM_API_KEY", "")
 VLM_MODEL = os.getenv("VLM_MODEL", "gpt-4o-mini")
 YOLO_MODEL_PATH = os.getenv("YOLO_MODEL", "yolov8n.pt")
-DETECT_LABELS = [l.strip() for l in os.getenv("DETECT_LABELS", "player").split(",") if l.strip()]
+# COCO classes are "person", not "player". Keep "player" working as an alias so
+# the default does not silently return zero detections.
+LABEL_ALIASES = {"player": "person", "players": "person"}
+DETECT_LABELS = [
+    LABEL_ALIASES.get(l.strip().lower(), l.strip().lower())
+    for l in os.getenv("DETECT_LABELS", "player").split(",")
+    if l.strip()
+]
 
 # ── Optional YOLO model (lazy) ─────────────────────────────────────────────
 
@@ -112,7 +121,10 @@ def _image_to_bytes(img: Image.Image, format: str = "JPEG") -> bytes:
 async def health():
     return {
         "status": "ok",
-        "yolo_available": _yolo_available,
+        # _yolo_available is only set after a load attempt, so it read false on
+        # a freshly started service even when the model was fine.
+        "yolo_available": _yolo_model is not None,
+        "yolo_model": YOLO_MODEL_PATH if _yolo_model is not None else None,
         "vlm_configured": bool(VLM_BASE_URL),
         "vlm_model": VLM_MODEL if VLM_BASE_URL else None,
         "detect_labels": DETECT_LABELS,
@@ -139,10 +151,13 @@ async def detect(
         )
 
     img = await _read_image(file)
-    target_label = (label or DETECT_LABELS[0] if DETECT_LABELS else None)
+    raw_label = label or (DETECT_LABELS[0] if DETECT_LABELS else None)
+    target_label = LABEL_ALIASES.get((raw_label or "").lower(), raw_label)
 
     try:
-        results = model(img)  # type: ignore[attr-defined]
+        # model() is synchronous; running it inline freezes the event loop and
+        # every other request (including /health) waits behind it.
+        results = await asyncio.to_thread(model, img)
     except Exception as exc:  # noqa: BLE001
         logger.exception("YOLO inference failed")
         raise HTTPException(status_code=500, detail=f"YOLO inference failed: {exc}") from exc
@@ -191,7 +206,8 @@ async def describe(file: UploadFile = File(...)):
     data_uri = f"data:image/jpeg;base64,{b64}"
 
     try:
-        completion = client.chat.completions.create(  # type: ignore[attr-defined]
+        completion = await asyncio.to_thread(
+            client.chat.completions.create,  # type: ignore[attr-defined]
             model=VLM_MODEL,
             messages=[
                 {
@@ -213,18 +229,12 @@ async def describe(file: UploadFile = File(...)):
 
 
 @app.post("/ask")
-async def ask(
-    prompt: str = Form(...),
-    file: Optional[UploadFile] = File(default=None),
-    context: Optional[str] = Form(default=None),
-):
+async def ask(request: Request):
     """
     Ask a VLM a question, optionally with an image and context.
 
-    Form fields:
-      prompt   — the question
-      file     — optional image
-      context  — optional JSON string of additional context
+    Accepts either JSON ({prompt, context}) or multipart form fields
+    (prompt, context, file). The JS client posts JSON; form uploads still work.
     """
     client = _get_vlm_client()
     if client is None:
@@ -233,12 +243,29 @@ async def ask(
             detail="VLM not configured. Set VLM_BASE_URL (and optionally VLM_API_KEY).",
         )
 
+    content_type = request.headers.get("content-type", "")
+    file: Optional[UploadFile] = None
+
+    if content_type.startswith("application/json"):
+        body = await request.json()
+        prompt = body.get("prompt")
+        context = body.get("context")
+    else:
+        form = await request.form()
+        prompt = form.get("prompt")
+        context = form.get("context")
+        file = form.get("file")
+
+    if not prompt:
+        raise HTTPException(status_code=422, detail="prompt is required")
+
     content: List[dict] = [{"type": "text", "text": prompt}]
 
     if context:
-        content.append({"type": "text", "text": f"Context: {context}"})
+        text = context if isinstance(context, str) else json.dumps(context)
+        content.append({"type": "text", "text": f"Context: {text}"})
 
-    if file:
+    if isinstance(file, UploadFile):
         img = await _read_image(file)
         img_bytes = _image_to_bytes(img)
         import base64
@@ -246,7 +273,8 @@ async def ask(
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
     try:
-        completion = client.chat.completions.create(  # type: ignore[attr-defined]
+        completion = await asyncio.to_thread(
+            client.chat.completions.create,  # type: ignore[attr-defined]
             model=VLM_MODEL,
             messages=[{"role": "user", "content": content}],
             max_tokens=1024,

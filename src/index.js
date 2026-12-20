@@ -16,6 +16,8 @@ export { Character } from "./core/character.js";
 export { Movement } from "./core/movement.js";
 export { Chat } from "./core/chat.js";
 export { GameJoin } from "./core/game_join.js";
+export { QuickLogin } from "./core/quick_login.js";
+export { NetstackBridge } from "./core/netstack_bridge.js";
 export {
   VisionDetector,
   VLM,
